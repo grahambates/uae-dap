@@ -228,7 +228,13 @@ class BreakpointManager {
   public dataBreakpointAtAddress(
     address: number
   ): BreakpointReference<DebugProtocol.DataBreakpoint> | undefined {
-    return this.dataBreakpoints.get(address);
+    // The access can hit any byte of the watched range
+    for (const ref of this.dataBreakpoints.values()) {
+      if (address >= ref.address && address < ref.address + (ref.size ?? 1)) {
+        return ref;
+      }
+    }
+    return undefined;
   }
 
   public async setInstructionBreakpoints(

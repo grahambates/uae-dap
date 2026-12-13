@@ -102,7 +102,7 @@ export class VasmSourceConstantResolver implements SourceConstantResolver {
           logger.log("[VASM] " + out);
           Array.from(
             output.matchAll(
-              /^([^ ]+) EXPR\((-?[0-9]+)=0x[0-9a-f]+\) (UNUSED )?EQU/gm
+              /^([^\s]+) EXPR\((-?[0-9]+)=0x[0-9a-f]+\) (UNUSED )?EQU/gm
             )
           ).forEach((m) => (constants[m[1]] = parseInt(m[2], 10)));
         } catch (err) {

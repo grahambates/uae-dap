@@ -8,6 +8,8 @@ export interface HaltEvent {
   signal: HaltSignal;
   label: string;
   threadId?: number;
+  /** Address of the access that triggered a data breakpoint */
+  watchAddress?: number;
 }
 
 export enum HaltSignal {
@@ -61,6 +63,8 @@ export class GdbClient {
   private eventEmitter: EventEmitter;
   private responseCallback?: (message: string) => void;
   private haltStatus: HaltEvent | undefined;
+  /** Received data not yet forming a complete packet */
+  private received = "";
 
   constructor(socket?: Socket) {
     this.eventEmitter = new EventEmitter();
@@ -78,6 +82,8 @@ export class GdbClient {
         } catch (error) {
           this.socket.destroy();
           this.socket = new Socket();
+          this.socket.on("data", this.handleData.bind(this));
+          this.received = "";
           reject(error);
         }
       };
@@ -174,7 +180,7 @@ export class GdbClient {
 
   public async writeMemory(address: number, dataToSend: string): Promise<void> {
     const size = Math.ceil(dataToSend.length / 2);
-    await this.request("M" + hex(address) + "," + size + ":" + dataToSend);
+    await this.request("M" + hex(address) + "," + hex(size) + ":" + dataToSend);
   }
 
   // Registers:
@@ -332,9 +338,15 @@ export class GdbClient {
   }
 
   private handleData(data: Buffer) {
-    const messages = [...data.toString().matchAll(/\$([^#]*)#[\da-f]{2}/g)].map(
-      (m) => m[1]
-    );
+    // A packet can be split between several reads
+    this.received += data.toString("latin1");
+    const messages: string[] = [];
+    let consumed = 0;
+    for (const m of this.received.matchAll(/\$([^#]*)#[\da-f]{2}/gi)) {
+      messages.push(m[1]);
+      consumed = (m.index ?? 0) + m[0].length;
+    }
+    this.received = this.received.substring(consumed);
     for (const message of messages) {
       if (this.responseCallback) {
         this.responseCallback(message);
@@ -375,7 +387,9 @@ export class GdbClient {
     const details = signalLabels[code] || "Exception";
     const threadMatch = message.match(/thread:(\d+)/);
     const threadId = threadMatch ? parseInt(threadMatch[1]) : undefined;
-    return { signal: code, label: details, threadId };
+    const watchMatch = message.match(/watch:([\da-f]+)/i);
+    const watchAddress = watchMatch ? parseInt(watchMatch[1], 16) : undefined;
+    return { signal: code, label: details, threadId, watchAddress };
   }
 }
 

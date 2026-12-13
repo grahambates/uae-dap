@@ -280,7 +280,7 @@ export class WinUAE extends Emulator {
       opts.mountDir &&
       !opts.args.some((v) => v.startsWith("filesystem") || v.match(/.adf/i))
     ) {
-      args.push("-s", "filesystem=rw,dh0:$" + opts.mountDir);
+      args.push("-s", "filesystem=rw,dh0:" + opts.mountDir);
     }
     return args;
   }

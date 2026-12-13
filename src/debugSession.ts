@@ -10,7 +10,7 @@ import {
 import { LogLevel } from "@vscode/debugadapter/lib/logger";
 import { DebugProtocol } from "@vscode/debugprotocol";
 import { Mutex } from "async-mutex";
-import { basename } from "path";
+import { basename, dirname } from "path";
 
 import {
   GdbClient,
@@ -127,6 +127,17 @@ const defaultArgs = {
   },
 };
 
+/**
+ * Local directory to mount as SYS: so that the local program is found at its remote path
+ */
+export function getMountDir(program: string, remoteProgram: string): string {
+  const local = program.replace(/\\/g, "/");
+  const remote = remoteProgram.replace(/^[^:]+:/, "");
+  return local.toLowerCase().endsWith("/" + remote.toLowerCase())
+    ? local.slice(0, -remote.length)
+    : dirname(local);
+}
+
 export class UAEDebugSession extends LoggingDebugSession {
   protected gdb: GdbClient;
   protected emulator?: Emulator;
@@ -151,14 +162,6 @@ export class UAEDebugSession extends LoggingDebugSession {
     this.setDebuggerColumnsStartAt1(false);
 
     this.gdb = new GdbClient();
-
-    process.on("unhandledRejection", (reason, p) => {
-      logger.error(reason + " Unhandled Rejection at Promise " + p);
-    });
-    process.on("uncaughtException", (err) => {
-      logger.error("Uncaught Exception thrown: " + this.errorString(err));
-      process.exit(1);
-    });
 
     const mutex = new Mutex();
     this.gdb.on("stop", (haltStatus) => {
@@ -270,9 +273,7 @@ export class UAEDebugSession extends LoggingDebugSession {
         let mountDir = undefined;
         if (args.program && args.remoteProgram) {
           // By default mount the dir containing the remote program as hard drive 0 (SYS:)
-          mountDir = args.program
-            .replace(/\\/, "/")
-            .replace(args.remoteProgram.replace(/^.+:/, ""), "");
+          mountDir = getMountDir(args.program, args.remoteProgram);
         }
 
         const runOpts: RunOptions = {
@@ -712,7 +713,7 @@ export class UAEDebugSession extends LoggingDebugSession {
     args: DebugProtocol.ReadMemoryArguments
   ) {
     this.handleAsyncRequest(response, async () => {
-      const address = parseInt(args.memoryReference);
+      const address = parseInt(args.memoryReference) + (args.offset ?? 0);
       let size = 0;
       let memory = "";
       const maxChunkSize = 1000;
@@ -747,24 +748,16 @@ export class UAEDebugSession extends LoggingDebugSession {
         address += args.offset;
       }
       const hexString = base64ToHex(args.data);
-      const count = hexString.length;
-      const maxChunkSize = 1000;
-      let remaining = count;
-      let size = 0;
-      while (remaining > 0) {
-        let chunkSize = maxChunkSize;
-        if (remaining < chunkSize) {
-          chunkSize = remaining;
-        }
+      const count = hexString.length / 2;
+      const maxChunkSize = 500;
+      for (let offset = 0; offset < count; offset += maxChunkSize) {
         await this.gdb.writeMemory(
-          address,
-          hexString.substring(size, chunkSize)
+          address + offset,
+          hexString.substring(offset * 2, (offset + maxChunkSize) * 2)
         );
-        remaining -= chunkSize;
-        size += chunkSize;
       }
       response.body = {
-        bytesWritten: size,
+        bytesWritten: count,
       };
     });
   }
@@ -927,7 +920,7 @@ export class UAEDebugSession extends LoggingDebugSession {
       manager.sourceBreakpointAtAddress(pc);
     let type = "breakpoint";
     if (!ref) {
-      ref = manager.dataBreakpointAtAddress(pc);
+      ref = manager.dataBreakpointAtAddress(e.watchAddress ?? pc);
       type = "data breakpoint";
     }
     if (!ref) {
@@ -976,6 +969,9 @@ export class UAEDebugSession extends LoggingDebugSession {
       logger.log(
         `[STOP] Evaluated conditional breakpoint ${bp.condition} = ${stop}`
       );
+      if (!stop) {
+        shouldStop = false;
+      }
     }
 
     // Hit count:
