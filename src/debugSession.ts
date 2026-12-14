@@ -1,5 +1,6 @@
 import {
   logger,
+  CapabilitiesEvent,
   InitializedEvent,
   TerminatedEvent,
   OutputEvent,
@@ -43,7 +44,7 @@ import SourceMap from "./sourceMap";
 import { DisassemblyManager } from "./disassembly";
 import { Threads } from "./hardware";
 import StackManager from "./stackManager";
-import promiseRetry from "promise-retry";
+import { WinUae6Client } from "./winuae6Client";
 import { helpSummary, commandHelp } from "./help";
 
 /**
@@ -110,7 +111,7 @@ const defaultArgs = {
   trace: false,
   exceptionMask: 0b111100,
   serverName: "localhost",
-  serverPort: 2345,
+  serverPort: undefined as number | undefined,
   emulatorBin: undefined,
   emulatorPrefix: undefined,
   emulatorType: process.platform === "win32" ? "winuae" : "fs-uae",
@@ -161,20 +162,29 @@ export class UAEDebugSession extends LoggingDebugSession {
     this.setDebuggerLinesStartAt1(false);
     this.setDebuggerColumnsStartAt1(false);
 
-    this.gdb = new GdbClient();
+    this.gdb = this.initClient(new GdbClient());
+  }
 
+  /**
+   * Handle the events of a client
+   */
+  protected initClient(gdb: GdbClient): GdbClient {
     const mutex = new Mutex();
-    this.gdb.on("stop", (haltStatus) => {
+    gdb.on("stop", (haltStatus) => {
       mutex.runExclusive(async () => {
         return this.handleStop(haltStatus).catch((err) => {
           logger.error(this.errorString(err));
         });
       });
     });
-    this.gdb.on("end", this.shutdown.bind(this));
-    this.gdb.on("output", (msg) => {
+    gdb.on("end", () => {
+      this.shutdown();
+      this.sendEvent(new TerminatedEvent());
+    });
+    gdb.on("output", (msg) => {
       this.sendEvent(new OutputEvent(msg + "\n", "console"));
     });
+    return gdb;
   }
 
   protected initializeRequest(
@@ -255,20 +265,32 @@ export class UAEDebugSession extends LoggingDebugSession {
 
       logger.log("[LAUNCH] " + JSON.stringify(args, null, 2));
 
+      if (args.emulatorType === "winuae6") {
+        this.gdb = this.initClient(new WinUae6Client());
+      }
+      if (!this.gdb.supportsRestart) {
+        // The client then restarts by launching a new session
+        this.sendEvent(
+          new CapabilitiesEvent({ supportsRestartRequest: false })
+        );
+      }
+
+      // Set default remoteProgram from program
+      if (args.program && !args.remoteProgram) {
+        args.remoteProgram = "SYS:" + basename(args.program);
+      }
+
       // Start the emulator
+      let serverPort = args.serverPort ?? 2345;
       if (startEmulator) {
         this.emulator = Emulator.getInstance(args.emulatorType as EmulatorType);
+        serverPort = args.serverPort ?? (await this.emulator.defaultPort());
         // Either program or mappings is required when debugging
         if (debug && !args.program && !args.mappings) {
           throw new Error(
             "Missing program or mapping argument in launch request"
           );
         }
-        // Set default remoteProgram from program
-        if (args.program && !args.remoteProgram) {
-          args.remoteProgram = "SYS:" + basename(args.program);
-        }
-
         // Determine HDD mount from program and remoteProgram
         let mountDir = undefined;
         if (args.program && args.remoteProgram) {
@@ -289,7 +311,7 @@ export class UAEDebugSession extends LoggingDebugSession {
         if (debug) {
           await this.emulator.debug({
             ...runOpts,
-            serverPort: args.serverPort,
+            serverPort,
             remoteProgram: args.remoteProgram as string,
           });
         } else {
@@ -301,25 +323,22 @@ export class UAEDebugSession extends LoggingDebugSession {
 
       if (!debug) {
         logger.log(`[LAUNCH] Not debugging`);
+        this.sendResponse(response);
         return;
       }
 
       this.sendEvent(new OutputEvent(helpSummary, "console"));
 
       // Connect to the remote debugger
-      await promiseRetry(
-        (retry, attempt) => {
-          logger.log(`[LAUNCH] Connecting to remote debugger... [${attempt}]`);
-          return this.gdb
-            .connect(args.serverName, args.serverPort)
-            .catch(retry);
-        },
-        { retries: 20, factor: 1.1 }
+      await this.gdb.start(
+        args.serverName,
+        serverPort,
+        args.remoteProgram ?? ""
       );
 
-      this.gdb.setExceptionBreakpoint(args.exceptionMask);
-      for (const threadId of [Threads.CPU, Threads.COPPER]) {
-        this.sendEvent(new ThreadEvent("started", threadId));
+      await this.gdb.setExceptionBreakpoint(args.exceptionMask);
+      for (const { id } of this.getThreads()) {
+        this.sendEvent(new ThreadEvent("started", id));
       }
 
       let hunks: Hunk[] = [];
@@ -356,7 +375,7 @@ export class UAEDebugSession extends LoggingDebugSession {
 
       if (args.stopOnEntry) {
         logger.log("[LAUNCH] Stopping on entry");
-        await this.gdb.stepIn(Threads.CPU);
+        await this.gdb.stopOnEntry(Threads.CPU);
         this.sendStoppedEvent(Threads.CPU, "entry");
       }
 
@@ -504,13 +523,16 @@ export class UAEDebugSession extends LoggingDebugSession {
   // Running program info:
 
   protected async threadsRequest(response: DebugProtocol.ThreadsResponse) {
-    response.body = {
-      threads: [
-        { id: Threads.CPU, name: "cpu" },
-        { id: Threads.COPPER, name: "copper" },
-      ],
-    };
+    response.body = { threads: this.getThreads() };
     this.sendResponse(response);
+  }
+
+  protected getThreads(): DebugProtocol.Thread[] {
+    const threads = [{ id: Threads.CPU, name: "cpu" }];
+    if (this.gdb.hasCopperThread) {
+      threads.push({ id: Threads.COPPER, name: "copper" });
+    }
+    return threads;
   }
 
   protected async stackTraceRequest(
@@ -554,7 +576,7 @@ export class UAEDebugSession extends LoggingDebugSession {
       if (haltStatus) {
         response.body = {
           exceptionId: haltStatus.signal.toString(),
-          description: haltStatus.label,
+          description: await this.gdb.getHaltDescription(),
           breakMode: "always",
         };
       }
@@ -584,8 +606,8 @@ export class UAEDebugSession extends LoggingDebugSession {
   ): Promise<void> {
     this.sendResponse(response);
     const [frame] = await this.stackManager().getPositions(threadId);
-    await this.gdb.stepToRange(threadId, frame.pc, frame.pc);
-    this.sendStoppedEvent(threadId, "step");
+    await this.gdb.stepOver(threadId, frame.pc);
+    await this.sendStepStopped(threadId);
   }
 
   protected async stepInRequest(
@@ -599,7 +621,7 @@ export class UAEDebugSession extends LoggingDebugSession {
     } else {
       await this.gdb.stepIn(threadId);
     }
-    this.sendStoppedEvent(threadId, "step");
+    await this.sendStepStopped(threadId);
   }
 
   protected async stepOutRequest(
@@ -611,14 +633,26 @@ export class UAEDebugSession extends LoggingDebugSession {
     if (positions[1]) {
       // Set a temp breakpoint after PC of prev stack frame
       const { pc } = positions[1];
-      await this.breakpointManager().addTemporaryBreakpoints(pc);
+      await this.breakpointManager().addTemporaryBreakpoints(
+        this.gdb.getStepOutAddresses(pc)
+      );
       await this.gdb.continueExecution(threadId);
     } else {
       // Step over instead
       const { pc } = positions[0];
-      await this.gdb.stepToRange(threadId, pc, pc);
-      this.sendStoppedEvent(threadId, "step");
+      await this.gdb.stepOver(threadId, pc);
+      await this.sendStepStopped(threadId);
     }
+  }
+
+  /**
+   * Send the event at the end of a step, which can be interrupted by an exception
+   */
+  protected async sendStepStopped(threadId: number) {
+    this.sendStoppedEvent(
+      threadId,
+      this.gdb.isStoppedByException() ? "exception" : "step"
+    );
   }
 
   // Variables:
@@ -661,8 +695,8 @@ export class UAEDebugSession extends LoggingDebugSession {
 
       // UAE debug console commands with '$' prefix
       if (args.expression.startsWith("$")) {
-        const res = await this.gdb.monitor(
-          "console " + args.expression.substring(1).trim()
+        const res = await this.gdb.consoleCommand(
+          args.expression.substring(1).trim()
         );
         this.sendEvent(new OutputEvent(res, "console"));
         response.body = { result: "", variablesReference: 0 };
@@ -874,7 +908,7 @@ export class UAEDebugSession extends LoggingDebugSession {
     logger.log(`[STOP] ${e.label} thread: ${e.threadId}`);
 
     // Any other halt code other than TRAP must be an exception:
-    if (e.signal !== HaltSignal.TRAP) {
+    if (e.signal !== HaltSignal.TRAP || e.exception !== undefined) {
       logger.log(`[STOP] Exception`);
       this.sendStoppedEvent(Threads.CPU, "exception");
       return;

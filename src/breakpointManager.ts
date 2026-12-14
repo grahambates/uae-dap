@@ -278,12 +278,10 @@ class BreakpointManager {
 
   // Temporary breakpoints:
 
-  public async addTemporaryBreakpoints(pc: number): Promise<void> {
+  public async addTemporaryBreakpoints(addresses: number[]): Promise<void> {
     await this.clearTemporaryBreakpoints();
 
-    // Set breakpoints at three possible offsets from PC
-    const tmpBreakpoints = [pc + 1, pc + 2, pc + 4];
-    for (const offset of tmpBreakpoints) {
+    for (const offset of addresses) {
       logger.log(`[BP] Temporary Breakpoint at ${formatAddress(offset)}`);
       this.temporaryBreakpoints.add(offset);
       await this.gdb.setBreakpoint(offset);

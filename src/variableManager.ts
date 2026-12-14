@@ -1044,7 +1044,7 @@ class VariableManager {
     const symbols = this.sourceMap.getSymbols();
     const isSymbol = symbols[expression] !== undefined;
 
-    const commandMatch = expression.match(/([mdcph?])(\s|$)/i);
+    const commandMatch = expression.match(/^([mdcph?])(\s|$)/i);
     const command = commandMatch?.[1];
 
     switch (command) {

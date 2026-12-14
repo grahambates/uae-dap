@@ -2,6 +2,7 @@ import { Socket } from "net";
 import { EventEmitter } from "events";
 import { logger } from "@vscode/debugadapter";
 import { Mutex } from "async-mutex";
+import promiseRetry from "promise-retry";
 import { hexStringToASCII } from "./utils/strings";
 
 export interface HaltEvent {
@@ -10,6 +11,12 @@ export interface HaltEvent {
   threadId?: number;
   /** Address of the access that triggered a data breakpoint */
   watchAddress?: number;
+  /** Exception vector, when the emulator reports it */
+  exception?: number;
+  /** Address of the instruction that caused the exception */
+  faultPc?: number;
+  /** Stopped at the entry point of the program */
+  entry?: boolean;
 }
 
 export enum HaltSignal {
@@ -57,14 +64,19 @@ const resp = {
 };
 
 export class GdbClient {
-  private socket: Socket;
-  private requestMutex = new Mutex();
+  /** Can the copper be debugged as a thread? */
+  public readonly hasCopperThread: boolean = true;
+  /** Can the program be restarted without starting the emulator again? */
+  public readonly supportsRestart: boolean = true;
+
+  protected socket: Socket;
+  protected requestMutex = new Mutex();
   private frameMutex = new Mutex();
   private eventEmitter: EventEmitter;
   private responseCallback?: (message: string) => void;
-  private haltStatus: HaltEvent | undefined;
+  protected haltStatus: HaltEvent | undefined;
   /** Received data not yet forming a complete packet */
-  private received = "";
+  protected received = "";
 
   constructor(socket?: Socket) {
     this.eventEmitter = new EventEmitter();
@@ -96,6 +108,23 @@ export class GdbClient {
       this.socket.once("ready", cb);
       this.socket.connect(port, host);
     });
+  }
+
+  /**
+   * Connect to the emulator, once the program is loaded
+   */
+  public async start(
+    host: string,
+    port: number,
+    _remoteProgram: string
+  ): Promise<void> {
+    await promiseRetry(
+      (retry, attempt) => {
+        logger.log(`[LAUNCH] Connecting to remote debugger... [${attempt}]`);
+        return this.connect(host, port).catch(retry);
+      },
+      { retries: 20, factor: 1.1 }
+    );
   }
 
   public destroy(): void {
@@ -162,6 +191,35 @@ export class GdbClient {
       "vCont;r" + hex(startAddress) + "," + hex(endAddress) + ":" + threadId,
       resp.STOP
     );
+  }
+
+  public async stepOver(threadId: number, pc: number): Promise<void> {
+    await this.stepToRange(threadId, pc, pc);
+  }
+
+  /**
+   * Stop at the entry of the program, after start
+   */
+  public async stopOnEntry(threadId: number): Promise<void> {
+    await this.stepIn(threadId);
+  }
+
+  /**
+   * Addresses where the execution can return to, from the PC of the caller's frame
+   */
+  public getStepOutAddresses(framePc: number): number[] {
+    return [framePc + 1, framePc + 2, framePc + 4];
+  }
+
+  public isStoppedByException(): boolean {
+    return this.haltStatus?.exception !== undefined;
+  }
+
+  /**
+   * Text describing why the program stopped
+   */
+  public async getHaltDescription(): Promise<string | undefined> {
+    return (await this.getHaltStatus())?.label;
   }
 
   public async getHaltStatus(): Promise<HaltEvent | null> {
@@ -267,6 +325,13 @@ export class GdbClient {
     return response;
   }
 
+  /**
+   * Execute a command of the emulator's debugger
+   */
+  public async consoleCommand(command: string): Promise<string> {
+    return this.monitor("console " + command);
+  }
+
   // Events:
 
   public on<U extends keyof Events>(event: U, listener: Events[U]): this {
@@ -284,7 +349,7 @@ export class GdbClient {
     return this;
   }
 
-  private sendEvent<U extends keyof Events>(
+  protected sendEvent<U extends keyof Events>(
     event: U,
     ...args: Parameters<Events[U]>
   ): void {
@@ -295,7 +360,7 @@ export class GdbClient {
 
   // Socket IO:
 
-  private async request(
+  protected async request(
     text: string,
     expectedResponse = resp.OK
   ): Promise<string> {
@@ -331,13 +396,17 @@ export class GdbClient {
 
   private async requestNoRes(text: string): Promise<void> {
     return this.requestMutex.runExclusive(async () => {
-      const req = `$${text}#${calculateChecksum(text)}`;
-      logger.log(`[GDB] --> ${req}`);
-      this.socket.write(req);
+      this.send(text);
     });
   }
 
-  private handleData(data: Buffer) {
+  protected send(text: string): void {
+    const req = `$${text}#${calculateChecksum(text)}`;
+    logger.log(`[GDB] --> ${req}`);
+    this.socket.write(req);
+  }
+
+  protected handleData(data: Buffer) {
     // A packet can be split between several reads
     this.received += data.toString("latin1");
     const messages: string[] = [];
@@ -347,33 +416,35 @@ export class GdbClient {
       consumed = (m.index ?? 0) + m[0].length;
     }
     this.received = this.received.substring(consumed);
-    for (const message of messages) {
-      if (this.responseCallback) {
-        this.responseCallback(message);
-      } else {
-        switch (message[0]) {
-          case "S":
-          case "T":
-            logger.log(`[GDB] STOP: ${message}`);
-            this.haltStatus = this.parseHaltStatus(message);
-            this.sendEvent("stop", this.haltStatus);
-            break;
-          case "W":
-            logger.log(`[GDB] END`);
-            this.sendEvent("end");
-            break;
-          case "O":
-            logger.log(`[GDB] OUTPUT: ${message}`);
-            this.sendEvent("output", hexStringToASCII(message.substring(1), 2));
-            break;
-          default:
-            logger.log(`[GDB] UNKNOWN: ${message}`);
-        }
+    messages.forEach((message) => this.handleMessage(message));
+  }
+
+  protected handleMessage(message: string): void {
+    if (this.responseCallback) {
+      this.responseCallback(message);
+    } else {
+      switch (message[0]) {
+        case "S":
+        case "T":
+          logger.log(`[GDB] STOP: ${message}`);
+          this.haltStatus = this.parseHaltStatus(message);
+          this.sendEvent("stop", this.haltStatus);
+          break;
+        case "W":
+          logger.log(`[GDB] END`);
+          this.sendEvent("end");
+          break;
+        case "O":
+          logger.log(`[GDB] OUTPUT: ${message}`);
+          this.sendEvent("output", hexStringToASCII(message.substring(1), 2));
+          break;
+        default:
+          logger.log(`[GDB] UNKNOWN: ${message}`);
       }
     }
   }
 
-  private parseHaltStatus(message: string): HaltEvent {
+  protected parseHaltStatus(message: string): HaltEvent {
     // Special case to treat S05 as exception:
     // Emulator currently returns this code for non-specified exceptions, but normally 05 is treated as a breakpoint.
     // We can differentiate because actual breakpoints use T05swbreak.

@@ -106,14 +106,15 @@
                 "type": "string",
                 "enum": [
                   "fs-uae",
-                  "winuae"
+                  "winuae",
+                  "winuae6"
                 ],
                 "description": "Emulator program type",
                 "default": "fs-uae"
               },
               "emulatorBin": {
                 "type": "string",
-                "description": "Path of emulator executable (default: use bundled version)"
+                "description": "Path of emulator executable (default: use bundled version). Required for winuae6: path of WinUAE 6.1 or later"
               },
               "emulatorPrefix": {
                 "type": "string",

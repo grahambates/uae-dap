@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Emulator type `winuae6`: official WinUAE 6.1 or later, on Windows, Linux and macOS
+
+### Fixed
+
+- Conditional breakpoints stopped when the condition was false
+- Data breakpoints were matched with the PC: their conditions and their stop reason were ignored
+- Hovering or watching a symbol ending with c, d, h, m or p showed nothing
+- Memory writes of more than 9 bytes, and reads with an offset
+- GDB packets split between several reads were lost
+- Default mount directory of WinUAE, and of projects having the name of the program in their path
+- Constants of the sources were not found with a vasm binary writing CRLF line endings
+- The launch request had no response with `noDebug`
+- An uncaught exception stopped the host process when the session was used as a library
+
 ## [1.1.5] - 2024-06-20
 
 ## Fixed
