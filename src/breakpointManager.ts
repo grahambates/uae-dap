@@ -114,7 +114,10 @@ class BreakpointManager {
           address = loc.address;
         }
 
-        await this.gdb.setBreakpoint(address);
+        // The same line can be there twice, with other columns: it is a single breakpoint
+        if (!newRefs.has(bp.line)) {
+          await this.gdb.setBreakpoint(address);
+        }
         const ref = {
           address,
           breakpoint: bp,
