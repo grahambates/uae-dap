@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The reason was not shown when the emulator stopped during the launch, such as a missing library
 - A breakpoint set twice on the same line was never removed from the emulator
 - Conditional breakpoints stopped when the condition was false
 - Data breakpoints were matched with the PC: their conditions and their stop reason were ignored

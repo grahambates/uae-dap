@@ -14,8 +14,8 @@ export interface RunOptions {
   args: string[];
   /** Directory to mount as hard drive 0 (SYS) */
   mountDir?: string;
-  /** Callback executed on process exit */
-  onExit?: () => void;
+  /** Callback executed on process exit, with its exit status and its last error messages */
+  onExit?: (reason: string) => void;
 }
 
 export interface DebugOptions extends RunOptions {
@@ -26,6 +26,11 @@ export interface DebugOptions extends RunOptions {
 export type EmulatorType = "fs-uae" | "winuae" | "winuae6";
 
 const isWin = process.platform === "win32";
+
+/** Number of lines of the error output kept to explain an exit */
+const ERROR_LINES = 5;
+/** Time left to read the error output of a process that has exited */
+const EXIT_OUTPUT_TIMEOUT = 500;
 
 /**
  * Base emulator class
@@ -151,20 +156,35 @@ export abstract class Emulator {
     logger.log(`[EMU] Starting emulator: ${newBin} ${args.join(" ")}`);
 
     return new Promise((resolve, reject) => {
-      this.childProcess = cp.spawn(newBin, args, { cwd, env });
-      this.childProcess.once("spawn", resolve);
-      this.childProcess.once("error", reject);
-      this.childProcess.once("exit", () => {
+      const child = cp.spawn(newBin, args, { cwd, env });
+      this.childProcess = child;
+      child.once("spawn", resolve);
+      child.once("error", reject);
+      let errorOutput = "";
+      child.stderr?.on("data", (data: Buffer) => {
+        errorOutput = (errorOutput + data.toString()).slice(-4000);
+      });
+      child.once("exit", (code, signal) => {
         logger.log(`[EMU] Emulator quit`);
-        if (opts.onExit) {
-          opts.onExit();
-        }
         this.childProcess = undefined;
+        let notified = false;
+        const notify = () => {
+          if (notified) return;
+          notified = true;
+          clearTimeout(timeout);
+          const status = signal ? `signal ${signal}` : `exit code ${code}`;
+          const lines = errorOutput.trim().split(/\r?\n/).slice(-ERROR_LINES);
+          const details = lines.join("\n").trim();
+          opts.onExit?.(details ? `${status}: ${details}` : status);
+        };
+        // The end of the output can arrive after the exit
+        const timeout = setTimeout(notify, EXIT_OUTPUT_TIMEOUT);
+        child.once("close", notify);
       });
       const onData = (data: Buffer) =>
         logger.log("[EMU] " + data.toString().trim());
-      this.childProcess.stdout?.on("data", onData);
-      this.childProcess.stderr?.on("data", onData);
+      child.stdout?.on("data", onData);
+      child.stderr?.on("data", onData);
     });
   }
 

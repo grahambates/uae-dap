@@ -254,6 +254,14 @@ export class UAEDebugSession extends LoggingDebugSession {
       },
     };
 
+    // Fails when the emulator stops before the program is started
+    let launching = debug;
+    let rejectLaunch: (err: Error) => void;
+    const emulatorStopped = new Promise<never>((_, reject) => {
+      rejectLaunch = reject;
+    });
+    emulatorStopped.catch(() => undefined);
+
     try {
       this.trace = args.trace;
       this.stopOnEntry = args.stopOnEntry;
@@ -303,8 +311,14 @@ export class UAEDebugSession extends LoggingDebugSession {
           prefix: args.emulatorPrefix,
           args: args.emulatorArgs,
           mountDir,
-          onExit: () => {
-            this.sendEvent(new TerminatedEvent());
+          onExit: (reason) => {
+            if (launching) {
+              rejectLaunch(
+                new Error(`The emulator stopped during the launch, ${reason}`)
+              );
+            } else {
+              this.sendEvent(new TerminatedEvent());
+            }
           },
         };
 
@@ -330,11 +344,11 @@ export class UAEDebugSession extends LoggingDebugSession {
       this.sendEvent(new OutputEvent(helpSummary, "console"));
 
       // Connect to the remote debugger
-      await this.gdb.start(
-        args.serverName,
-        serverPort,
-        args.remoteProgram ?? ""
-      );
+      await Promise.race([
+        this.gdb.start(args.serverName, serverPort, args.remoteProgram ?? ""),
+        emulatorStopped,
+      ]);
+      launching = false;
 
       await this.gdb.setExceptionBreakpoint(args.exceptionMask);
       for (const { id } of this.getThreads()) {
@@ -382,6 +396,8 @@ export class UAEDebugSession extends LoggingDebugSession {
       // Tell client that we can now handle breakpoints etc.
       this.sendEvent(new InitializedEvent());
     } catch (err) {
+      launching = false;
+      this.gdb.destroy();
       this.sendEvent(new TerminatedEvent());
       response.success = false;
       if (err instanceof Error) {
