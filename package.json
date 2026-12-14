@@ -1,6 +1,6 @@
 {
   "name": "uae-dap",
-  "version": "1.2.0-winuae6.1",
+  "version": "1.2.0-winuae6.2",
   "description": "Debug Adapter Protocol for Amiga development with FS-UAE or WinUAE",
   "main": "out/src/index.js",
   "displayName": "Amiga Assembly Debugger",
