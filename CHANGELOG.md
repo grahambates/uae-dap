@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Constants of the sources were not found with a vasm binary writing CRLF line endings
 - The launch request had no response with `noDebug`
 - An uncaught exception stopped the host process when the session was used as a library
+- Vulnerable dependencies: `glob` and `temp` are no longer used
 
 ## [1.1.5] - 2024-06-20
 
