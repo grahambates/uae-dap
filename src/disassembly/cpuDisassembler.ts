@@ -49,7 +49,9 @@ export async function disassemble(
     );
     offset += 2;
   }
-  return { instructions, code: codeLines.join("\n") };
+  // As the output of cstool, each line ends with a new line
+  const code = codeLines.map((l) => l + "\n").join("");
+  return { instructions, code };
 
   function addLine(lineOffset: number, bytes: string, text: string) {
     const [mnemonic, operands] = text.split("\t");
@@ -105,11 +107,12 @@ function runCstool(buffer: string, address: number): Promise<string> {
 function parseCode(code: string, address: number): CodeLine[] {
   const lines: CodeLine[] = [];
   for (const l of splitLines(code)) {
-    const elms = l.trim().split("  ");
+    const elms = l.trimStart().split("  ");
     if (elms.length > 2) {
       const bytes = elms[1].trim();
       const size = bytes.split(" ").length;
-      let text = elms.slice(2).join("  ").trim();
+      // The text is kept as cstool gives it, with the tab after a mnemonic without operands
+      let text = elms.slice(2).join("  ");
       if (text.startsWith(".byte")) {
         // Data skipped by cstool
         const data = bytes.replace(/ /g, "");

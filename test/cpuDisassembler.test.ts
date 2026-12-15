@@ -21,7 +21,7 @@ describe("cpuDisassembler", () => {
       ["0x00000006", "dc.w      $ffff"],
       ["0x00000008", "rts"],
     ]);
-    expect(code.split("\n")[3]).toBe(" 8  4e 75  rts");
+    expect(code.split("\n")[3]).toBe(" 8  4e 75  rts\t");
   });
 
   it("disassembles a whole buffer of data", async () => {
