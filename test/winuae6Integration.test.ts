@@ -149,6 +149,48 @@ describeLive("WinUAE 6.1 integration", () => {
     expect(await line()).toBe(LINE.inner);
   });
 
+  it("disassembles around the PC as the Disassembly View asks", async () => {
+    await launch(false, [{ line: LINE.inner }]);
+    await stopped("breakpoint");
+    const pc = (await frames())[0].instructionPointerReference as string;
+    const disassemble = async (instructionOffset: number, count: number) => {
+      const { body } = await dc.customRequest("disassemble", {
+        memoryReference: pc,
+        offset: 0,
+        instructionOffset,
+        instructionCount: count,
+      });
+      const instructions: DebugProtocol.DisassembledInstruction[] =
+        body.instructions;
+      expect(instructions).toHaveLength(count);
+      return instructions;
+    };
+    const addresses = (instructions: DebugProtocol.DisassembledInstruction[]) =>
+      instructions.map((i) => parseInt(i.address));
+
+    // Opening the view: the instruction at index -instructionOffset is the one of the PC
+    const around = await disassemble(-200, 400);
+    expect(parseInt(around[200].address)).toBe(parseInt(pc));
+    expect(around[200].line).toBe(LINE.inner);
+    expect(around.slice(197, 200).map((i) => i.line)).toEqual([
+      LINE.jsr,
+      LINE.nop,
+      LINE.nop + 1,
+    ]);
+    // The call targets the address of inner
+    expect(around[197].instruction).toMatch(
+      new RegExp(`\\$${parseInt(pc).toString(16)}\\b`)
+    );
+    const all = addresses(around);
+    expect(all.every((a, i) => i === 0 || a > all[i - 1])).toBe(true);
+
+    // Scrolling: the instructions just before and after the ones shown
+    const before = addresses(await disassemble(-250, 50));
+    expect(before[49]).toBeLessThan(all[0]);
+    const after = addresses(await disassemble(200, 50));
+    expect(after[0]).toBeGreaterThan(all[399]);
+  });
+
   it("evaluates the conditions and changes breakpoints while running", async () => {
     await launch(false, [{ line: LINE.lea, condition: "d0 == 5" }]);
     await stopped("breakpoint");

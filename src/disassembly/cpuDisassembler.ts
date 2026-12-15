@@ -6,15 +6,83 @@ import { findWasmDir } from "../utils/files";
 
 /**
  * Disassemble a buffer into CPU instructions
+ *
+ * The bytes that are not an instruction are a dc.w: cstool skips them (SKIPDATA mode), and if it
+ * still stops, the disassembly goes on after them, so that the whole buffer is disassembled.
  */
 export async function disassemble(
   buffer: string,
   startAddress = 0
 ): Promise<DisassembledOutput> {
-  const args = ["m68k", buffer];
+  const size = Math.floor(buffer.length / 2);
+  const instructions: DebugProtocol.DisassembledInstruction[] = [];
+  const codeLines: string[] = [];
+  let offset = 0;
+  while (offset < size) {
+    let lines: CodeLine[] = [];
+    try {
+      const address = startAddress + offset;
+      lines = parseCode(
+        await runCstool(buffer.substring(offset * 2), address),
+        address
+      );
+    } catch (err) {
+      // Nothing could be disassembled at offset
+      if (offset === 0 && size < 2) {
+        throw err;
+      }
+    }
+    for (const line of lines) {
+      addLine(offset + line.offset, line.bytes, line.text);
+    }
+    const last = lines[lines.length - 1];
+    offset = last ? offset + last.offset + last.size : offset;
+    if (size - offset < 2) {
+      break;
+    }
+    // A word that cstool cannot disassemble
+    const word = buffer.substring(offset * 2, offset * 2 + 4).toLowerCase();
+    addLine(
+      offset,
+      `${word.substring(0, 2)} ${word.substring(2)}`,
+      `dc.w\t$${word}`
+    );
+    offset += 2;
+  }
+  return { instructions, code: codeLines.join("\n") };
 
+  function addLine(lineOffset: number, bytes: string, text: string) {
+    const [mnemonic, operands] = text.split("\t");
+    instructions.push({
+      address: formatHexadecimal(startAddress + lineOffset),
+      instruction: operands ? mnemonic.padEnd(10) + operands : mnemonic,
+      line: instructions.length,
+      instructionBytes: bytes,
+      column: 0,
+    });
+    codeLines.push(`${lineOffset.toString(16).padStart(2)}  ${bytes}  ${text}`);
+  }
+}
+
+export interface DisassembledOutput {
+  instructions: DebugProtocol.DisassembledInstruction[];
+  code: string;
+}
+
+interface CodeLine {
+  /** Offset in bytes from the start of the disassembled buffer */
+  offset: number;
+  /** Bytes in hexadecimal, separated by spaces */
+  bytes: string;
+  size: number;
+  /** Mnemonic, then a tab and the operands if any */
+  text: string;
+}
+
+/** Disassembles the buffer at address: the targets of the branches are addresses */
+function runCstool(buffer: string, address: number): Promise<string> {
   const wasmPath = path.join(findWasmDir(), "cstool");
-  const proc = cp.fork(wasmPath, args, {
+  const proc = cp.fork(wasmPath, ["-s", "m68k", buffer, address.toString(16)], {
     stdio: "pipe",
     // Prevent the child process from also being started in inspect mode
     // See https://github.com/nodejs/node/issues/14325
@@ -27,54 +95,29 @@ export async function disassemble(
 
   return new Promise((resolve, reject) => {
     proc.on("exit", () =>
-      code.includes("ERROR")
-        ? reject(code)
-        : resolve(processOutput(code, startAddress))
+      code.includes("ERROR") ? reject(code) : resolve(code)
     );
     proc.on("error", () => reject(code));
   });
 }
 
-export interface DisassembledOutput {
-  instructions: DebugProtocol.DisassembledInstruction[];
-  code: string;
-}
-
-function processOutput(code: string, startAddress: number): DisassembledOutput {
-  const instructions: DebugProtocol.DisassembledInstruction[] = [];
-
-  const lines = splitLines(code);
-  let i = 0;
-  for (let l of lines) {
-    l = l.trim();
-    if (l.length > 0) {
-      const elms = l.split("  ");
-      if (elms.length > 2) {
-        const instructionElms = elms[2].split("\t");
-        let instruction = elms[2];
-        if (instructionElms.length > 1) {
-          instruction = instructionElms[0].padEnd(10) + instructionElms[1];
-        }
-        const offset = parseInt(elms[0], 16);
-
-        instructions.push({
-          address: formatHexadecimal(startAddress + offset),
-          instruction,
-          line: i,
-          instructionBytes: elms[1],
-          column: 0,
-        });
-      } else {
-        instructions.push({
-          address: formatHexadecimal(i),
-          instruction: l,
-          line: i,
-          instructionBytes: l,
-          column: 0,
-        });
+/** Lines of cstool: "<address>  <bytes>  <mnemonic>\t<operands>", the offsets from address */
+function parseCode(code: string, address: number): CodeLine[] {
+  const lines: CodeLine[] = [];
+  for (const l of splitLines(code)) {
+    const elms = l.trim().split("  ");
+    if (elms.length > 2) {
+      const bytes = elms[1].trim();
+      const size = bytes.split(" ").length;
+      let text = elms.slice(2).join("  ").trim();
+      if (text.startsWith(".byte")) {
+        // Data skipped by cstool
+        const data = bytes.replace(/ /g, "");
+        text = `${size === 2 ? "dc.w" : "dc.b"}\t$${data}`;
       }
-      i++;
+      const offset = parseInt(elms[0], 16) - address;
+      lines.push({ offset, bytes, size, text });
     }
   }
-  return { instructions, code };
+  return lines;
 }
