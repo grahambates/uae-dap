@@ -12,6 +12,31 @@ implementation is now based on the current 4.x dev build, and as such has some l
 totally usable though and is much closer to current WinUAE, allowing us to share common patches rather than maintaining
 two separate GDB implementations.
 
+### Official WinUAE
+
+WinUAE 6.1 and later has its own GDB server, on Windows, Linux and macOS: no patched binary is needed. It is not bundled.
+Install it from [winuae.net](https://www.winuae.net/), then set `emulatorType` to `"winuae6"` and `emulatorBin` to the path
+of its executable (or of the macOS `.app`):
+
+```json
+{
+  "program": "/project/uae/dh0/gencop",
+  "emulatorType": "winuae6",
+  "emulatorBin": "/opt/winuae/winuae",
+  "emulatorArgs": ["-s", "quickstart=a500,1", "-s", "warp=true"],
+  "stopOnEntry": true
+}
+```
+
+Differences with the patched emulators:
+
+- The copper thread and the trace frames are not available. The callers in the call stack are guessed from the return
+  addresses found on the stack.
+- The exceptions are described with the instruction, the address and the access that caused them.
+- The `$` prefix in the console sends a [monitor command](https://github.com/tonioni/WinUAE/blob/master/README_unix.md#winuae-monitor-commands)
+  to WinUAE, for example `$tasks` or `$screenshot /tmp/screen.png`.
+- The session ends when the Amiga is reset.
+
 Tested with:
 
 - NeoVim [nvim-dap plugin](https://github.com/mfussenegger/nvim-dap). See example below.
@@ -59,19 +84,33 @@ dap.configurations.asm68k = {
 
 ### Configuration options:
 
-| Option          | Type                   | Description                                                                                   | Default                                              |
-| --------------- | ---------------------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| `program`       | `string`               | Local path of target Amiga binary                                                             | -                                                    |
-| `remoteProgram` | `string`               | Remote path of target Amiga binary                                                            | `"SYS:{basename(program)}"`                          |
-| `stopOnEntry`   | `boolean`              | Automatically stop target after launch                                                        | `false`                                              |
-| `noDebug`       | `boolean`              | Just launch emulator without debugging                                                        | `false`                                              |
-| `trace`         | `boolean`              | Enable verbose logging                                                                        | `false`                                              |
-| `serverName`    | `string`               | Host name of the debug server                                                                 | `"localhost"`                                        |
-| `serverPort`    | `number`               | Port number of the debug server                                                               | `2345`                                               |
-| `exceptionMask` | `number`               | Mask used to catch the exceptions                                                             | `0b1111111111100`                                    |
-| `emulatorType`  | `"fs-uae" \| "winuae"` | Emulator program type                                                                         | `"winuae"` on windows, `"fs-uae"` on other platforms |
-| `emulatorBin`   | `string`               | Path of emulator executable                                                                   | bundled version                                      |
-| `emulatorArgs`  | `string[]`             | Additional CLI args to pass to emulator program. Remote debugger args are added automatically | `[]`                                                 |
+| Option          | Type                                | Description                                                                                   | Default                                              |
+| --------------- | ----------------------------------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| `program`       | `string`                            | Local path of target Amiga binary                                                             | -                                                    |
+| `remoteProgram` | `string`                            | Remote path of target Amiga binary                                                            | `"SYS:{basename(program)}"`                          |
+| `stopOnEntry`   | `boolean`                           | Automatically stop target after launch                                                        | `false`                                              |
+| `noDebug`       | `boolean`                           | Just launch emulator without debugging                                                        | `false`                                              |
+| `trace`         | `boolean`                           | Enable verbose logging                                                                        | `false`                                              |
+| `serverName`    | `string`                            | Host name of the debug server                                                                 | `"localhost"`                                        |
+| `serverPort`    | `number`                            | Port number of the debug server                                                               | `2345`, a free port for `"winuae6"`                  |
+| `exceptionMask` | `number`                            | Mask used to catch the exceptions                                                             | `0b1111111111100`                                    |
+| `emulatorType`  | `"fs-uae" \| "winuae" \| "winuae6"` | Emulator program type                                                                         | `"winuae"` on windows, `"fs-uae"` on other platforms |
+| `emulatorBin`   | `string`                            | Path of emulator executable                                                                   | bundled version, required for `"winuae6"`            |
+| `emulatorArgs`  | `string[]`                          | Additional CLI args to pass to emulator program. Remote debugger args are added automatically | `[]`                                                 |
+
+## Development
+
+The adapter can be debugged without rebuilding nor linking it in the editor extension that uses it:
+
+1. `npm ci`, then `npm run watch`
+2. In VS Code, run the "Server" launch configuration: the adapter waits for a client on the port 4711
+3. In the project of the Amiga program, add `"debugServer": 4711` to the launch configuration and start it: VS Code connects
+   to this adapter instead of the one of the extension, and the breakpoints set in its sources are hit
+
+Tests:
+
+- `npm run check`: lint, types, and unit tests. They use a fake GDB server, no emulator is needed.
+- `WINUAE6_BIN=<path of WinUAE> npm test`: also debug a program in the real WinUAE, after `npm run build`.
 
 ## Changes
 

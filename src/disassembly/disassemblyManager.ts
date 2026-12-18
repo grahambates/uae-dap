@@ -21,6 +21,28 @@ export interface DisassembledLine {
   isCopper: boolean;
 }
 
+/** Size of the longest 68000 instruction */
+const MAX_CPU_INSTRUCTION_SIZE = 10;
+const COPPER_INSTRUCTION_SIZE = 4;
+/** Address of an instruction that could not be disassembled: VS Code ignores it */
+const INVALID_ADDRESS = "-1";
+
+function invalidInstructions(
+  count: number
+): DebugProtocol.DisassembledInstruction[] {
+  return Array.from({ length: Math.max(0, count) }, () => ({
+    address: INVALID_ADDRESS,
+    instruction: "-------",
+  }));
+}
+
+function padInstructions(
+  instructions: DebugProtocol.DisassembledInstruction[],
+  count: number
+): DebugProtocol.DisassembledInstruction[] {
+  return [...instructions, ...invalidInstructions(count - instructions.length)];
+}
+
 export class DisassemblyManager {
   private sourceHandles = new Handles<DisassembledFile>();
   protected lineCache = new Map<number, DisassembledLine>();
@@ -33,54 +55,53 @@ export class DisassemblyManager {
 
   /**
    * Disassemble memory to CPU or Copper instructions
+   *
+   * Without a segmentId, the reply follows the DAP disassemble request: exactly instructionCount
+   * instructions, the one at index i being the (instructionOffset + i)th from the instruction at
+   * memoryReference + offset. VS Code's Disassembly View relies on it to find the instruction of the
+   * PC. Instructions that cannot be disassembled are given the address -1, which it ignores.
    */
   public async disassemble(
     args: DebugProtocol.DisassembleArguments & DisassembledFile
   ): Promise<DebugProtocol.DisassembledInstruction[]> {
-    let { memoryReference } = args;
-    let firstAddress: number | undefined;
-    const hasOffset = args.offset || args.instructionOffset;
-    if (memoryReference && hasOffset) {
-      // Apply offset to address
-      firstAddress = parseInt(args.memoryReference);
-      if (args.offset) {
-        firstAddress -= args.offset;
-      }
-
-      try {
-        // Set memoryReference to segment address if found
-        const location = this.sourceMap.lookupAddress(firstAddress);
-        const segment = this.sourceMap.getSegmentInfo(location.segmentIndex);
-        memoryReference = segment.address.toString();
-      } catch (_) {
-        // Not found
-      }
-    }
-
     if (
       args.segmentId === undefined &&
-      !memoryReference &&
+      !args.memoryReference &&
       !args.instructionCount
     ) {
       throw new Error(`Unable to disassemble; invalid parameters ${args}`);
     }
 
-    // Check whether memoryReference points to previously disassembled copper lines if not specified.
-    const isCopper =
-      args.copper ?? this.isCopperLine(parseInt(args.memoryReference));
-
-    let instructions =
-      args.segmentId !== undefined
-        ? await this.disassembleSegment(args.segmentId)
-        : await this.disassembleAddressExpression(
-            memoryReference,
-            args.instructionCount * 4,
-            args.offset ?? 0,
-            isCopper
-          );
+    let instructions: DebugProtocol.DisassembledInstruction[];
+    if (args.segmentId !== undefined) {
+      instructions = await this.disassembleSegment(args.segmentId);
+    } else {
+      // Check whether memoryReference points to previously disassembled copper lines if not specified.
+      const isCopper =
+        args.copper ?? this.isCopperLine(parseInt(args.memoryReference));
+      const address = await this.evaluateAddress(
+        args.memoryReference,
+        isCopper
+      );
+      if (address === undefined) {
+        throw new Error("Unable to resolve address expression void returned");
+      }
+      instructions = await (isCopper
+        ? this.disassembleCopperRange
+        : this.disassembleCpuRange
+      ).call(
+        this,
+        address + (args.offset ?? 0),
+        args.instructionOffset ?? 0,
+        args.instructionCount
+      );
+    }
 
     // Add source line data to instructions
     for (const instruction of instructions) {
+      if (instruction.address === INVALID_ADDRESS) {
+        continue;
+      }
       try {
         const line = this.sourceMap.lookupAddress(
           parseInt(instruction.address)
@@ -92,76 +113,193 @@ export class DisassemblyManager {
         // Not found
       }
     }
+    return instructions;
+  }
 
-    // Nothing left to do?
-    if (!firstAddress || !args.instructionOffset) {
-      return instructions;
-    }
-
-    // Find index of instruction matching first address
-    const instructionIndex = instructions.findIndex(
-      ({ address }) => parseInt(address) === firstAddress
+  /**
+   * count copper instructions, from the (instructionOffset)th one from address
+   */
+  private async disassembleCopperRange(
+    address: number,
+    instructionOffset: number,
+    count: number
+  ): Promise<DebugProtocol.DisassembledInstruction[]> {
+    let first = address + instructionOffset * COPPER_INSTRUCTION_SIZE;
+    const instructions = invalidInstructions(
+      Math.min(count, Math.max(0, Math.ceil(-first / COPPER_INSTRUCTION_SIZE)))
     );
-    if (instructionIndex === -1) {
-      // Not found
-      return instructions;
+    first += instructions.length * COPPER_INSTRUCTION_SIZE;
+    const remaining = count - instructions.length;
+    if (remaining > 0) {
+      try {
+        instructions.push(
+          ...(
+            await this.disassembleAddress(
+              first,
+              remaining * COPPER_INSTRUCTION_SIZE,
+              true
+            )
+          ).slice(0, remaining)
+        );
+      } catch (_) {
+        // Unreadable memory
+      }
     }
+    return padInstructions(instructions, count);
+  }
 
-    // Apply instruction offset
-    const offsetIndex = instructionIndex + args.instructionOffset;
-
-    // Negative offset:
-    if (offsetIndex < 0) {
-      // Pad instructions array with dummy entries
-      const emptyArray = new Array<DebugProtocol.DisassembledInstruction>(
-        -offsetIndex
+  /**
+   * count CPU instructions, from the (instructionOffset)th one from the instruction at address
+   */
+  private async disassembleCpuRange(
+    address: number,
+    instructionOffset: number,
+    count: number
+  ): Promise<DebugProtocol.DisassembledInstruction[]> {
+    const instructions: DebugProtocol.DisassembledInstruction[] = [];
+    if (instructionOffset < 0) {
+      const before = await this.disassembleCpuBefore(
+        address,
+        -instructionOffset
       );
-      const firstInstructionAddress = parseInt(instructions[0].address);
-      let currentAddress = firstInstructionAddress - 4;
-      for (let i = emptyArray.length - 1; i >= 0; i--) {
-        emptyArray[i] = {
-          address: formatHexadecimal(currentAddress),
-          instruction: "-------",
-        };
-        currentAddress -= 4;
-        if (currentAddress < 0) {
-          currentAddress = 0;
-        }
-      }
-      instructions = emptyArray.concat(instructions);
+      instructions.push(...before.slice(0, count));
     }
-    // Positive offset within range:
-    if (offsetIndex > 0 && offsetIndex < instructions.length) {
-      // Splice up to start??
-      // TODO: check this
-      instructions = instructions.splice(0, offsetIndex);
+    const remaining = count - instructions.length;
+    if (remaining > 0) {
+      const skipped = Math.max(0, instructionOffset);
+      const after = await this.disassembleCpuFrom(address, skipped + remaining);
+      instructions.push(...after.slice(skipped));
     }
+    return instructions;
+  }
 
-    // Ensure instructions length matches requested count:
-    if (instructions.length < args.instructionCount) {
-      // Too few instructions:
+  /**
+   * count CPU instructions, the first one at address
+   */
+  private async disassembleCpuFrom(
+    address: number,
+    count: number
+  ): Promise<DebugProtocol.DisassembledInstruction[]> {
+    let instructions: DebugProtocol.DisassembledInstruction[] = [];
+    try {
+      const memory = await this.gdb.readMemory(
+        address,
+        count * MAX_CPU_INSTRUCTION_SIZE
+      );
+      instructions = (await disassemble(memory, address)).instructions;
+    } catch (_) {
+      // Unreadable memory
+    }
+    return padInstructions(instructions.slice(0, count), count);
+  }
 
-      // Get address of last instruction
-      const lastInstruction = instructions[instructions.length - 1];
-      let lastAddress = parseInt(lastInstruction.address);
-      if (lastInstruction.instructionBytes) {
-        lastAddress += lastInstruction.instructionBytes.split(" ").length;
+  /**
+   * The count CPU instructions ending just before the one at address
+   *
+   * Instructions have different sizes: where they start before an address is not known.
+   * The disassembly starts at the segment of the program holding the address, or else far enough
+   * before it to find again the instruction boundaries, and is kept if an instruction starts at
+   * address.
+   */
+  private async disassembleCpuBefore(
+    address: number,
+    count: number
+  ): Promise<DebugProtocol.DisassembledInstruction[]> {
+    if (count <= 0) {
+      return [];
+    }
+    const start = Math.max(0, address - count * MAX_CPU_INSTRUCTION_SIZE);
+    let instructions: DebugProtocol.DisassembledInstruction[] | undefined;
+
+    const segmentStart = this.segmentStart(address);
+    if (segmentStart !== undefined && segmentStart > start) {
+      const inSegment = await this.disassembleCpuUpTo(segmentStart, address);
+      if (inSegment) {
+        const missing = count - inSegment.length;
+        instructions =
+          missing > 0
+            ? [
+                ...(await this.disassembleCpuBefore(segmentStart, missing)),
+                ...inSegment,
+              ]
+            : inSegment;
       }
+    }
+    for (
+      let skipped = 0;
+      !instructions &&
+      skipped < MAX_CPU_INSTRUCTION_SIZE &&
+      start + skipped < address;
+      skipped += 2
+    ) {
+      instructions = await this.disassembleCpuUpTo(start + skipped, address);
+    }
+    if (!instructions && start < address) {
+      // Data before address, such as the header of a segment
+      instructions = await this.disassembleCpuUpTo(start, address, true);
+    }
+    instructions = (instructions ?? []).slice(-count);
+    return [
+      ...invalidInstructions(count - instructions.length),
+      ...instructions,
+    ];
+  }
 
-      // Pad instructions array with dummy instructions at correct addresses
-      const padLength = args.instructionCount - instructions.length;
-      for (let i = 0; i < padLength; i++) {
-        instructions.push({
-          address: formatHexadecimal(lastAddress + i * 4),
-          instruction: "-------",
+  /**
+   * The CPU instructions from start to address, if one of them starts at address
+   */
+  private async disassembleCpuUpTo(
+    start: number,
+    address: number,
+    cutAtAddress = false
+  ): Promise<DebugProtocol.DisassembledInstruction[] | undefined> {
+    try {
+      const memory = await this.gdb.readMemory(
+        start,
+        address - start + MAX_CPU_INSTRUCTION_SIZE
+      );
+      const { instructions } = await disassemble(memory, start);
+      const index = instructions.findIndex(
+        (instruction) => parseInt(instruction.address) >= address
+      );
+      if (index < 0) {
+        return undefined;
+      }
+      if (parseInt(instructions[index].address) === address) {
+        return instructions.slice(0, index);
+      }
+      if (!cutAtAddress) {
+        return undefined;
+      }
+      // The instruction before address overlaps it: its words are data
+      const before = instructions.slice(0, index - 1);
+      for (
+        let wordAddress = parseInt(instructions[index - 1].address);
+        wordAddress < address;
+        wordAddress += 2
+      ) {
+        const wordOffset = (wordAddress - start) * 2;
+        const word = memory.substring(wordOffset, wordOffset + 4);
+        before.push({
+          address: formatHexadecimal(wordAddress),
+          instruction: "dc.w".padEnd(10) + "$" + word,
+          instructionBytes: `${word.substring(0, 2)} ${word.substring(2)}`,
         });
       }
-    } else if (instructions.length > args.instructionCount) {
-      // Too many instructions - truncate
-      instructions = instructions.splice(0, args.instructionCount);
+      return before;
+    } catch (_) {
+      return undefined;
     }
+  }
 
-    return instructions;
+  /**
+   * Start of the segment of the program holding address, if it is not its first byte
+   */
+  private segmentStart(address: number): number | undefined {
+    return this.sourceMap
+      .getSegmentsInfo()
+      .find((s) => s.address < address && address < s.address + s.size)
+      ?.address;
   }
 
   /**

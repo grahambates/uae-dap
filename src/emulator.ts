@@ -1,6 +1,7 @@
 import { logger } from "@vscode/debugadapter";
 import * as cp from "child_process";
 import * as fs from "fs";
+import { createServer } from "net";
 import { dirname, join } from "path";
 import { findBinDir } from "./utils/files";
 
@@ -13,8 +14,8 @@ export interface RunOptions {
   args: string[];
   /** Directory to mount as hard drive 0 (SYS) */
   mountDir?: string;
-  /** Callback executed on process exit */
-  onExit?: () => void;
+  /** Callback executed on process exit, with its exit status and its last error messages */
+  onExit?: (reason: string) => void;
 }
 
 export interface DebugOptions extends RunOptions {
@@ -22,9 +23,14 @@ export interface DebugOptions extends RunOptions {
   remoteProgram: string;
 }
 
-export type EmulatorType = "fs-uae" | "winuae";
+export type EmulatorType = "fs-uae" | "winuae" | "winuae6";
 
 const isWin = process.platform === "win32";
+
+/** Number of lines of the error output kept to explain an exit */
+const ERROR_LINES = 5;
+/** Time left to read the error output of a process that has exited */
+const EXIT_OUTPUT_TIMEOUT = 500;
 
 /**
  * Base emulator class
@@ -59,9 +65,44 @@ export abstract class Emulator {
         return new FsUAE();
       case "winuae":
         return new WinUAE();
+      case "winuae6":
+        return new WinUAE6();
       default:
         throw new Error("Unsupported emulator type " + type);
     }
+  }
+
+  /**
+   * Port for the debug server when the launch config has none
+   */
+  public async defaultPort(): Promise<number> {
+    return 2345;
+  }
+
+  /**
+   * Environment variables of the emulator process
+   */
+  protected env(): NodeJS.ProcessEnv {
+    return {
+      ...process.env,
+      LD_LIBRARY_PATH: ".", // Allow Linux fs-uae to find bundled .so files
+    };
+  }
+
+  /**
+   * Find the emulator binary to run
+   */
+  protected findBin(customBin?: string, prefix?: string): string {
+    const defaultBin = this.defaultBin();
+    let bin = customBin || defaultBin;
+    if (customBin && !this.checkBin(customBin, prefix)) {
+      logger.warn("Defaulting to bundled emulator binary");
+      bin = defaultBin;
+    }
+    if (!this.checkBin(bin, prefix)) {
+      throw new Error("[EMU] No suitable emulator binary");
+    }
+    return bin;
   }
 
   /**
@@ -102,23 +143,11 @@ export abstract class Emulator {
    * Start emulator process
    */
   public run(opts: RunOptions): Promise<void> {
-    const customBin = opts.bin;
     const prefix = opts.prefix;
-    const defaultBin = this.defaultBin();
-    let bin = customBin || defaultBin;
-    if (customBin && !this.checkBin(customBin, prefix)) {
-      logger.warn("Defaulting to bundled emulator binary");
-      bin = defaultBin;
-    }
-    if (!this.checkBin(bin, prefix)) {
-      throw new Error("[EMU] No suitable emulator binary");
-    }
+    const bin = this.findBin(opts.bin, prefix);
 
     const cwd = dirname(bin);
-    const env = {
-      ...process.env,
-      LD_LIBRARY_PATH: ".", // Allow Linux fs-uae to find bundled .so files
-    };
+    const env = this.env();
 
     const [newBin, args] = this.parsePrefix(bin, prefix);
     args.push(...opts.args);
@@ -127,20 +156,35 @@ export abstract class Emulator {
     logger.log(`[EMU] Starting emulator: ${newBin} ${args.join(" ")}`);
 
     return new Promise((resolve, reject) => {
-      this.childProcess = cp.spawn(newBin, args, { cwd, env });
-      this.childProcess.once("spawn", resolve);
-      this.childProcess.once("error", reject);
-      this.childProcess.once("exit", () => {
+      const child = cp.spawn(newBin, args, { cwd, env });
+      this.childProcess = child;
+      child.once("spawn", resolve);
+      child.once("error", reject);
+      let errorOutput = "";
+      child.stderr?.on("data", (data: Buffer) => {
+        errorOutput = (errorOutput + data.toString()).slice(-4000);
+      });
+      child.once("exit", (code, signal) => {
         logger.log(`[EMU] Emulator quit`);
-        if (opts.onExit) {
-          opts.onExit();
-        }
         this.childProcess = undefined;
+        let notified = false;
+        const notify = () => {
+          if (notified) return;
+          notified = true;
+          clearTimeout(timeout);
+          const status = signal ? `signal ${signal}` : `exit code ${code}`;
+          const lines = errorOutput.trim().split(/\r?\n/).slice(-ERROR_LINES);
+          const details = lines.join("\n").trim();
+          opts.onExit?.(details ? `${status}: ${details}` : status);
+        };
+        // The end of the output can arrive after the exit
+        const timeout = setTimeout(notify, EXIT_OUTPUT_TIMEOUT);
+        child.once("close", notify);
       });
       const onData = (data: Buffer) =>
         logger.log("[EMU] " + data.toString().trim());
-      this.childProcess.stdout?.on("data", onData);
-      this.childProcess.stderr?.on("data", onData);
+      child.stdout?.on("data", onData);
+      child.stderr?.on("data", onData);
     });
   }
 
@@ -211,10 +255,7 @@ export class FsUAE extends Emulator {
     }
     // Check version string to ensure correct patched version
     const cwd = dirname(bin);
-    const env = {
-      ...process.env,
-      LD_LIBRARY_PATH: ".", // Allow Linux fs-uae to find bundled .so files
-    };
+    const env = this.env();
 
     const [newBin, args] = this.parsePrefix(bin, prefix);
     args.push("--version");
@@ -280,7 +321,7 @@ export class WinUAE extends Emulator {
       opts.mountDir &&
       !opts.args.some((v) => v.startsWith("filesystem") || v.match(/.adf/i))
     ) {
-      args.push("-s", "filesystem=rw,dh0:$" + opts.mountDir);
+      args.push("-s", "filesystem=rw,dh0:" + opts.mountDir);
     }
     return args;
   }
@@ -294,5 +335,91 @@ export class WinUAE extends Emulator {
       args.push("-s", "debugging_trigger=" + opts.remoteProgram);
     }
     return args;
+  }
+}
+
+/**
+ * Official WinUAE, version 6.1 or later: Windows, Linux and macOS.
+ * It is not bundled: the launch config must have the path of its executable.
+ */
+export class WinUAE6 extends Emulator {
+  public defaultPort(): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const server = createServer();
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        const address = server.address();
+        server.close(() =>
+          address && typeof address === "object"
+            ? resolve(address.port)
+            : reject(new Error("No port available"))
+        );
+      });
+    });
+  }
+
+  protected defaultBin(): string {
+    return "";
+  }
+
+  protected env(): NodeJS.ProcessEnv {
+    return process.env;
+  }
+
+  protected findBin(customBin?: string, prefix?: string): string {
+    if (!customBin) {
+      throw new Error(
+        "emulatorBin is needed: the path of WinUAE 6.1 or later (https://www.winuae.net)"
+      );
+    }
+    const bin = this.resolveAppBundle(customBin);
+    if (!this.checkBin(bin, prefix)) {
+      throw new Error(`WinUAE not found or not executable: '${bin}'`);
+    }
+    return bin;
+  }
+
+  /**
+   * Path of the executable in a macOS application bundle
+   */
+  private resolveAppBundle(bin: string): string {
+    if (!/\.app\/?$/i.test(bin) || !fs.existsSync(bin)) {
+      return bin;
+    }
+    const dir = join(bin, "Contents", "MacOS");
+    const name = fs.readdirSync(dir).find((f) => /^winuae$/i.test(f));
+    if (!name) {
+      throw new Error(`No WinUAE executable in '${dir}'`);
+    }
+    return join(dir, name);
+  }
+
+  protected runArgs(opts: RunOptions): string[] {
+    const args: string[] = [];
+    const option = (name: string, value: string) => {
+      if (!opts.args.some((v) => v.startsWith(name + "="))) {
+        args.push("-s", `${name}=${value}`);
+      }
+    };
+    option("use_gui", "no");
+    if (isWin) {
+      option("win32.start_not_captured", "yes");
+    }
+    if (
+      opts.mountDir &&
+      !opts.args.some((v) => v.startsWith("filesystem") || v.match(/\.adf/i))
+    ) {
+      args.push("-s", "filesystem=rw,dh0:" + opts.mountDir);
+    }
+    return args;
+  }
+
+  protected debugArgs(opts: DebugOptions): string[] {
+    return [
+      "-s",
+      "debugging_features=gdbserver",
+      "-s",
+      "gdb_port=" + opts.serverPort,
+    ];
   }
 }

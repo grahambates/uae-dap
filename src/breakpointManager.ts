@@ -114,7 +114,10 @@ class BreakpointManager {
           address = loc.address;
         }
 
-        await this.gdb.setBreakpoint(address);
+        // The same line can be there twice, with other columns: it is a single breakpoint
+        if (!newRefs.has(bp.line)) {
+          await this.gdb.setBreakpoint(address);
+        }
         const ref = {
           address,
           breakpoint: bp,
@@ -228,7 +231,13 @@ class BreakpointManager {
   public dataBreakpointAtAddress(
     address: number
   ): BreakpointReference<DebugProtocol.DataBreakpoint> | undefined {
-    return this.dataBreakpoints.get(address);
+    // The access can hit any byte of the watched range
+    for (const ref of this.dataBreakpoints.values()) {
+      if (address >= ref.address && address < ref.address + (ref.size ?? 1)) {
+        return ref;
+      }
+    }
+    return undefined;
   }
 
   public async setInstructionBreakpoints(
@@ -272,12 +281,10 @@ class BreakpointManager {
 
   // Temporary breakpoints:
 
-  public async addTemporaryBreakpoints(pc: number): Promise<void> {
+  public async addTemporaryBreakpoints(addresses: number[]): Promise<void> {
     await this.clearTemporaryBreakpoints();
 
-    // Set breakpoints at three possible offsets from PC
-    const tmpBreakpoints = [pc + 1, pc + 2, pc + 4];
-    for (const offset of tmpBreakpoints) {
+    for (const offset of addresses) {
       logger.log(`[BP] Temporary Breakpoint at ${formatAddress(offset)}`);
       this.temporaryBreakpoints.add(offset);
       await this.gdb.setBreakpoint(offset);

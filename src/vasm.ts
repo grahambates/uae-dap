@@ -1,7 +1,7 @@
 import * as cp from "child_process";
 import * as path from "path";
 import { basename } from "path";
-import { openSync } from "temp";
+import { tmpdir } from "os";
 import * as fs from "fs/promises";
 import { SourceConstantResolver } from "./variableManager";
 import { findWasmDir } from "./utils/files";
@@ -87,7 +87,8 @@ export class VasmSourceConstantResolver implements SourceConstantResolver {
     const vasm = new Vasm(this.vasmOptions?.binaryPath);
     await Promise.all(
       Array.from(sourceFiles).map(async (src) => {
-        const outFile = openSync(basename(src));
+        const outDir = await fs.mkdtemp(path.join(tmpdir(), "uae-dap-"));
+        const outFile = path.join(outDir, basename(src) + ".out");
         const userArgs = this.vasmOptions?.args ?? [];
         try {
           const out = await vasm.run([
@@ -95,14 +96,14 @@ export class VasmSourceConstantResolver implements SourceConstantResolver {
             "-Ftest",
             "-quiet",
             "-o",
-            outFile.path,
+            outFile,
             src,
           ]);
-          const output = (await fs.readFile(outFile.path)).toString();
+          const output = (await fs.readFile(outFile)).toString();
           logger.log("[VASM] " + out);
           Array.from(
             output.matchAll(
-              /^([^ ]+) EXPR\((-?[0-9]+)=0x[0-9a-f]+\) (UNUSED )?EQU/gm
+              /^([^\s]+) EXPR\((-?[0-9]+)=0x[0-9a-f]+\) (UNUSED )?EQU/gm
             )
           ).forEach((m) => (constants[m[1]] = parseInt(m[2], 10)));
         } catch (err) {
@@ -116,7 +117,7 @@ export class VasmSourceConstantResolver implements SourceConstantResolver {
             `[VASM] Error building ${src} to get constants:\n${msg}`
           );
         } finally {
-          fs.unlink(outFile.path);
+          await fs.rm(outDir, { recursive: true, force: true });
         }
       })
     );
