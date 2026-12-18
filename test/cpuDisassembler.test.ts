@@ -1,4 +1,28 @@
+import * as path from "path";
 import { disassemble } from "../src/disassembly/cpuDisassembler";
+
+// Set to a script that the child processes load first
+let mockPreload: string | undefined;
+jest.mock("child_process", () => {
+  const actual = jest.requireActual("child_process");
+  return {
+    ...actual,
+    fork: (modulePath: string, args: string[], options: object) =>
+      actual.fork(
+        modulePath,
+        args,
+        mockPreload
+          ? {
+              ...options,
+              env: {
+                ...process.env,
+                NODE_OPTIONS: `--require "${mockPreload}"`,
+              },
+            }
+          : options
+      ),
+  };
+});
 
 describe("cpuDisassembler", () => {
   it("gives the addresses of the instructions and the targets of the branches", async () => {
@@ -28,5 +52,23 @@ describe("cpuDisassembler", () => {
     const { instructions } = await disassemble("000a".repeat(100));
     expect(instructions).toHaveLength(100);
     expect(instructions[99].address).toBe("0x000000c6");
+  });
+
+  describe("when the host writes errors of its own on stderr", () => {
+    afterEach(() => (mockPreload = undefined));
+
+    it("still disassembles the instructions", async () => {
+      // The child process writes on stderr as one of Electron (VS Code) does
+      // NODE_OPTIONS drops the backslashes of a Windows path
+      mockPreload = path
+        .join(__dirname, "fixtures", "electronStderr.js")
+        .replace(/\\/g, "/");
+      // movea.l $4.w,a6 / moveq #0,d0
+      const { instructions } = await disassemble("2c7800047000");
+      expect(instructions.map((i) => i.instruction)).toEqual([
+        "movea.l   $4.w, a6",
+        "moveq     #$0, d0",
+      ]);
+    });
   });
 });

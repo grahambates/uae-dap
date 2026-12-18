@@ -91,15 +91,20 @@ function runCstool(buffer: string, address: number): Promise<string> {
     execArgv: [],
   });
 
+  // Only stdout holds the code: when the host is Electron (VS Code), stderr also gets its own
+  // messages, such as "[...:ERROR:...crashpad...] CreateFile: ...", that are not errors of cstool.
   let code = "";
+  let errors = "";
   proc.stdout?.on("data", (data) => (code += data));
-  proc.stderr?.on("data", (data) => (code += data));
+  proc.stderr?.on("data", (data) => (errors += data));
 
   return new Promise((resolve, reject) => {
-    proc.on("exit", () =>
-      code.includes("ERROR") ? reject(code) : resolve(code)
+    proc.on("exit", (exitCode) =>
+      exitCode !== 0 || /^ERROR:/m.test(errors) || /^ERROR:/m.test(code)
+        ? reject(errors || code)
+        : resolve(code)
     );
-    proc.on("error", () => reject(code));
+    proc.on("error", (err) => reject(errors || err.message));
   });
 }
 
